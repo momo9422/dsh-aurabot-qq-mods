@@ -1,6 +1,6 @@
 {
   "name": "aurabot-module-qq-call",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "private": true,
   "description": "QQ 语音实时通话（Aurabot 模块）：只用来跑测试，模块本身零依赖",
   "scripts": {
