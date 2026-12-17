@@ -1,5 +1,5 @@
 // QQ语音通话 · 插件本体
-// 把合成语音送进 QQ 语音通话：自动接听 → 抓对方声音 → 识别 → 大模型 → 合成 → 播回通话
+// 把合成语音送进 QQ 语音通话：自动接听 / 拒接 → 抓对方声音 → 识别 → 大模型 → 合成 → 播回通话
 // 运行时代码在 modules-data/qq-call/runtime（Python），面板在 panel.js
 //
 // 进程管理用 pid 文件（modules-data/qq-call/run/*.pid），不用纯内存句柄：
@@ -10,7 +10,7 @@ import { join } from 'node:path'
 
 let disposed = false
 // 版本只有这一处：module.json 里也写同一个，运行时部署戳用它判断「要不要覆盖脚本」
-const VERSION = '0.3.3'
+const VERSION = '0.4.0'
 
 // ---------- 子进程退出：分类 / 退避 / 降级 ----------
 // 下面三个是纯函数，测试直接 import；计数状态在 setup 里按进程名维护。
@@ -51,9 +51,9 @@ export function normalizePolicy(value) {
 export function answerEnv(settings) {
   const s = settings || {}
   return {
-    // 她要不要接：decide 让她自己决定 / always 总是接 / never 一律不接
+    // 她要不要接：decide 让她自己决定 / always 总是接 / never 一律拒接
     QQ_CALL_ANSWER_POLICY: normalizePolicy(s.answerPolicy),
-    // 她没给出判断时（模型不通、回得看不懂）：answer 先接上 / skip 先不接
+    // 她没给出判断时（模型不通、回得看不懂）：answer 先接上 / skip 先拒接
     QQ_CALL_ANSWER_ON_ERROR: String(s.answerOnError || 'answer').trim().toLowerCase() === 'skip' ? 'skip' : 'answer',
     QQ_CALL_ANSWER_TIMEOUT: String(Number(s.answerTimeout) || 3),
     QQ_CALL_ANSWER_WAIT_MAX: String(Number(s.answerWaitMax) || 5),
@@ -65,7 +65,7 @@ export default {
   name: 'QQ语音通话',
   version: VERSION,
   api: 1,
-  description: '接入 QQ 语音通话：自动接听、实时识别对方说话、模型开口回答',
+  description: '接入 QQ 语音通话：自动接听或拒接、实时识别对方说话、模型开口回答',
   defaults: {
     on: true,
     autoAnswer: true,
@@ -89,9 +89,9 @@ export default {
       label: '接不接这通电话',
       type: 'select',
       options: [
-        { value: 'decide', label: '她自己决定（看是谁打来的、几点了）' },
+        { value: 'decide', label: '她自己决定（接、拒接、等一会儿都她定）' },
         { value: 'always', label: '总是接' },
-        { value: 'never', label: '一律不接，只记下来电' },
+        { value: 'never', label: '一律拒接（点红色拒接键，并记下来电）' },
       ],
       hint: '她自己决定时，来电人昵称、当前时间和她的来电记录会交给对话模型，一通电话只问一次',
     },
@@ -101,7 +101,7 @@ export default {
       type: 'select',
       options: [
         { value: 'answer', label: '先接上（模型不通也不漏接）' },
-        { value: 'skip', label: '先不接' },
+        { value: 'skip', label: '先拒接（点红色拒接键）' },
       ],
       hint: '模型超时、接口不通、回的话看不懂，都算「没给出判断」',
     },

@@ -8,4 +8,4 @@ sherpa-onnx>=1.10
 piper-tts
 edge-tts
 pillow
-pyautogui
+# pyautogui 已改为 ctypes 原生鼠标点击（_mouse_click），不再依赖

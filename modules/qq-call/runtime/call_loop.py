@@ -48,6 +48,7 @@ OUT = Path(__file__).parent / "out"
 CALL_FLAG = OUT / "call.flag"
 GREETING = os.environ.get("QQ_CALL_GREETING") or "喂？是我呀。你怎么突然想起给我打电话了。"
 PERSONA_FILE = OUT / "persona.txt"   # Aurabot 启动时写进来的她的人格
+WARDROBE_FILE = OUT / "wardrobe.txt"  # 人格里的衣柜段单独收在这儿，平时不发给模型
 # 模型不通时的兜底：随机挑一句，别每次都一模一样
 FALLBACK_GREETS = [
     "喂？……怎么想起给我打电话了。",
@@ -68,16 +69,33 @@ SILENT_FIRST = os.environ.get("QQ_CALL_SILENT_FIRST", "1") != "0"   # 接通后�
 SILENT_OPEN_SEC = int(os.environ.get("QQ_CALL_SILENT_OPEN_SEC", "30") or 30)
 
 
-def build_system() -> str:
-    """她的人格（Aurabot 写进来的）+ 打电话的说话方式。"""
+def persona_mtime() -> float:
+    try:
+        return PERSONA_FILE.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def build_system() -> tuple[str, str]:
+    """她的人格（Aurabot 写进来的）+ 打电话的说话方式。
+
+    衣柜那段摘出来单独收进 out/wardrobe.txt：平时每轮都不发，她问起穿什么才带上，
+    不然两千来字的搭配清单会跟着每一句话重复烧一遍 token。
+    """
     persona = ""
     try:
         persona = PERSONA_FILE.read_text(encoding="utf-8").strip()
     except OSError:
         pass
+    persona, wardrobe = logic.split_wardrobe(persona)
+    if wardrobe:
+        try:
+            WARDROBE_FILE.write_text(wardrobe, encoding="utf-8")
+        except OSError:
+            pass
     if persona:
-        return persona + "\n\n【现在的情形】\n" + SYSTEM_PROMPT
-    return SYSTEM_PROMPT
+        return persona + "\n\n【现在的情形】\n" + SYSTEM_PROMPT, wardrobe
+    return SYSTEM_PROMPT, wardrobe
 
 
 # ---------- 通话窗口检测（只在真的通话中才催话） ----------
@@ -142,7 +160,8 @@ class Dialog:
         self.last_spoken_at = time.time()  # 启动时不立刻催话
         self.prompt_idx = 0
         self.last_flag = CALL_FLAG.stat().st_mtime if CALL_FLAG.exists() else 0.0
-        self.system = build_system()
+        self.system, self.wardrobe = build_system()
+        self.persona_mtime = persona_mtime()
         self.seg = logic.VoiceSegmenter(
             sample_rate=SAMPLE_RATE, frame_ms=FRAME_MS,
             silence_end_ms=SILENCE_END_MS, min_speech_ms=MIN_SPEECH_MS,
@@ -152,19 +171,44 @@ class Dialog:
         self.connected_at = 0.0
         self.user_spoke = False       # 这通电话里对方开过口没有
 
+    # ---------- 人格 / 衣柜 ----------
+    def refresh_persona(self) -> None:
+        """人格文件换了（面板重新同步、手改）就重建，衣柜跟着重新切。"""
+        mtime = persona_mtime()
+        if mtime == self.persona_mtime:
+            return
+        self.persona_mtime = mtime
+        self.system, self.wardrobe = build_system()
+        note = f"衣柜 {len(self.wardrobe)} 字，问起穿着才带上" if self.wardrobe else "人格里没有衣柜段"
+        print(f"  [人格] 已重读（{note}）", flush=True)
+
     # ---------- 大模型 ----------
     def llm(self, text: str, remember: bool = True) -> str:
-        messages = logic.build_messages(self.system, self.history, text)
+        self.refresh_persona()
+        system = self.system
+        if self.wardrobe and logic.wants_wardrobe(text):
+            system = system + "\n\n" + self.wardrobe
+            print("  [衣柜] 这句问到穿着，把衣柜带上", flush=True)
+        messages = logic.build_messages(system, self.history, text)
         body = json.dumps({"model": LLM_MODEL, "messages": messages, "max_tokens": 160, "temperature": 0.8}).encode()
         req = urllib.request.Request(LLM_URL, data=body, headers={"content-type": "application/json"}, method="POST")
-        t0 = time.time()
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = json.loads(resp.read())
-        reply = data["choices"][0]["message"]["content"].strip()
-        if remember:
-            self.history = logic.append_turn(self.history, text, reply)
-        print(f"  [llm] {time.time() - t0:.2f}s -> {reply}")
-        return reply
+        # 接口超时、断连不该把整个通话进程带走：重试一次，还不行就这一轮不出声。
+        for attempt in (1, 2):
+            t0 = time.time()
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    data = json.loads(resp.read())
+                reply = data["choices"][0]["message"]["content"].strip()
+                if remember:
+                    self.history = logic.append_turn(self.history, text, reply)
+                print(f"  [llm] {time.time() - t0:.2f}s -> {reply}", flush=True)
+                return reply
+            except Exception as e:
+                print(f"  [llm] 第 {attempt} 次失败：{type(e).__name__}: {e}", flush=True)
+                if attempt == 2:
+                    return ""
+                time.sleep(1.0)
+        return ""
 
     # ---------- 说话 ----------
     def say(self, text: str) -> None:
@@ -193,7 +237,8 @@ class Dialog:
                 )
             else:
                 kick = "（电话刚接通，对面是打电话来的人。你先开口，一两句口语，别解释、别问你是谁、别重复问好。）"
-            return self.llm(kick, remember=False)
+            line = self.llm(kick, remember=False)
+            return line or (random.choice(FALLBACK_GREETS) if SILENT_FIRST else GREETING)
         except Exception as e:
             print(f"  [开场白] 模型不通：{e}")
             return random.choice(FALLBACK_GREETS) if SILENT_FIRST else GREETING
@@ -234,6 +279,8 @@ class Dialog:
             reply = self.llm(prompt, remember=False)
         except Exception as e:
             print(f"  [开口] 模型不通：{e}")
+            reply = random.choice(FALLBACK_COMFORT)
+        if not reply:
             reply = random.choice(FALLBACK_COMFORT)
         self.say_async(reply)
 
@@ -309,7 +356,10 @@ class Dialog:
                         time.sleep(0.15)
                         reply = self.llm(text)
                         self.prompt_idx = 0
-                        self.say_async(reply)
+                        if reply:
+                            self.say_async(reply)
+                        else:
+                            print("  [llm] 这轮没拿到回复，先不出声", flush=True)
                 self.maybe_greet()
 
 
@@ -322,6 +372,9 @@ def simulate(text: str) -> None:
     print(f"[模拟对方] {text}")
     print(f"[识别] {heard}  ({(time.time() - t0) * 1000:.0f} ms)")
     reply = d.llm(heard)
+    if not reply:
+        print("[模拟] 模型没回，跳过播放")
+        return
     t1 = time.time()
     d.say(reply)
     print(f"[播完] 回复音频耗时 {time.time() - t1:.2f}s")

@@ -7,15 +7,16 @@
 """
 from __future__ import annotations
 
-# ---------- 来电：看到窗口 → 点接听 / 不接 ----------
+# ---------- 来电：看到窗口 → 点接听 / 拒接 ----------
 
 class CallGate:
-    """来电窗口 + 绿色接听钮 → 决定点还是不点。
+    """来电窗口 + 绿色接听钮 → 决定接听、拒接还是不动。
 
     状态：
         idle      没有来电窗口
         ringing   看到来电窗口（绿钮命中）
         answered  已经点过接听
+        rejected  已经点过拒接
         ended     这通电话结束了
 
     只做判断，动作（真的点 / --dry 只截图）留给调用方。
@@ -24,6 +25,7 @@ class CallGate:
     IDLE = "idle"
     RINGING = "ringing"
     ANSWERED = "answered"
+    REJECTED = "rejected"
     ENDED = "ended"
 
     def __init__(self, cooldown: float = 10.0, auto: bool = True):
@@ -55,11 +57,18 @@ class CallGate:
         self._last_click[hwnd] = float(now)
         self.state = self.ANSWERED
 
+    def mark_rejected(self, hwnd: int, now: float) -> None:
+        self._last_click[hwnd] = float(now)
+        self.state = self.REJECTED
+
     def on_window_gone(self, hwnd: int) -> str:
-        """窗口消失：接过的算这通结束，没接过的当没来过。"""
+        """窗口消失：接过的算这通结束，拒接的算已拒接，没动过的当没来过。"""
         if self.state == self.ANSWERED:
             self.state = self.ENDED
             return "ended"
+        if self.state == self.REJECTED:
+            self.state = self.ENDED
+            return "rejected"
         if self.state == self.RINGING:
             self.state = self.IDLE
             return "missed"
@@ -172,6 +181,44 @@ def append_turn(history: list[dict], text: str, reply: str, limit: int = 8) -> l
                          {"role": "assistant", "content": reply}], limit)
 
 
+# ---------- 穿着：衣柜平时不进上下文，问起了才拿出来 ----------
+
+# 衣柜段的标题（人格里用【衣柜 …】和【衣柜清单 …】，markdown 写成 ## 衣柜 也行）
+_WARDROBE_MARKS = ("衣柜",)
+
+# 这句里出现这些词，才把衣柜带上；闲聊不带，省下每轮那两千来字
+_WARDROBE_WORDS = (
+    "穿", "衣服", "衣柜", "衣橱", "外套", "上衣", "裙子", "长裙", "短裙", "连衣裙",
+    "裤子", "短裤", "睡裤", "睡衣", "睡裙", "浴袍", "睡袍", "卫衣", "衬衫", "针织",
+    "吊带", "旗袍", "泳装", "泳衣", "制服", "汉服", "浴衣", "围裙", "换装", "打扮",
+    "袜", "鞋", "靴",
+)
+
+
+def split_wardrobe(text: str) -> tuple[str, str]:
+    """把人格里的衣柜段摘出来，剩下的才是每轮都要发的那部分。
+
+    衣柜段 = 以【衣柜…】开头的标题行起，到下一个【…】标题之前（markdown 的 # 标题同理）。
+    返回（剩下的人格, 衣柜段）；人格里没有衣柜段时第二项是空串。
+    """
+    keep: list[str] = []
+    boxes: list[str] = []
+    inside = False
+    for line in str(text or "").splitlines():
+        head = line.lstrip()
+        if head.startswith("【"):
+            inside = head.startswith("【" + _WARDROBE_MARKS[0])
+        elif head.startswith("#"):
+            inside = any(m in head[:16] for m in _WARDROBE_MARKS)
+        (boxes if inside else keep).append(line)
+    return "\n".join(keep).strip(), "\n".join(boxes).strip()
+
+
+def wants_wardrobe(text: str) -> bool:
+    """这句是不是在问她穿什么、或者提到衣服。命中就给衣柜，闲聊不给。"""
+    return any(w in str(text or "") for w in _WARDROBE_WORDS)
+
+
 # ---------- 静默：先只听不说 / 一直没人说话 ----------
 
 def idle_action(
@@ -259,7 +306,8 @@ def caller_from_title(title: str, unknown: str = "未知号码") -> str:
 def parse_verdict(text: str, wait_max: float = 5.0) -> dict | None:
     """把她那一行回话解析成决定。
 
-    只认三种：接 / 不接 / 等N（秒）；后面可用「｜」接一句理由。
+    只认三种：接 / 拒接 / 等N（秒）；后面可用「｜」接一句理由。
+    旧的「不接」仍认，等同于「拒接」。
     返回 {"answer": True | False | None, "delay": 秒, "reason": 理由}；
     完全看不懂（空、闲聊、一大段解释）返回 None，交给兜底策略。
     """
@@ -279,8 +327,8 @@ def parse_verdict(text: str, wait_max: float = 5.0) -> dict | None:
             break
     low = line.lower()
 
-    # 「不接」要先于「接」判，否则会被「接」抢走
-    if any(k in line for k in ("不接", "挂断", "挂掉", "别接", "不接听")) or "no" in low or "decline" in low:
+    # 「拒接 / 不接」要先于「接」判，否则会被「接」抢走
+    if any(k in line for k in ("拒接", "拒绝", "不接", "挂断", "挂掉", "别接", "不接听")) or "no" in low or "decline" in low or "reject" in low:
         return {"answer": False, "delay": 0.0, "reason": reason}
 
     for token in ("等", "wait"):
@@ -310,30 +358,30 @@ def decide_answer(policy: str = "decide", verdict: dict | None = None, on_error:
 
     policy:
         always   总是接（模块原来的行为）
-        never    一律不接
+        never    一律拒接（点红色拒接键）
         decide   让她自己决定（默认）
-    on_error: decide 时模型没回 / 回得看不懂怎么办 —— answer 先接上，skip 先不接
-    返回 {"action": "answer" | "decline" | "wait", "delay": 秒, "why": 人话}
+    on_error: decide 时模型没回 / 回得看不懂怎么办 —— answer 先接上，skip 先拒接
+    返回 {"action": "answer" | "reject" | "wait", "delay": 秒, "why": 人话}
     """
     p = (policy or "decide").strip().lower()
     if p == "always":
         return {"action": "answer", "delay": 0.0, "why": "策略：总是接"}
     if p == "never":
-        return {"action": "decline", "delay": 0.0, "why": "策略：都不接"}
+        return {"action": "reject", "delay": 0.0, "why": "策略：一律拒接"}
 
-    fallback_skip = (on_error or "answer").strip().lower() == "skip"
+    fallback_reject = (on_error or "answer").strip().lower() == "skip"
     if not verdict:
-        return {"action": "decline" if fallback_skip else "answer", "delay": 0.0,
-                "why": "她没给出判断，按兜底" + ("不接" if fallback_skip else "接上")}
+        return {"action": "reject" if fallback_reject else "answer", "delay": 0.0,
+                "why": "她没给出判断，按兜底" + ("拒接" if fallback_reject else "接上")}
     if verdict.get("answer") is True:
         return {"action": "answer", "delay": 0.0, "why": verdict.get("reason") or "她想接"}
     if verdict.get("answer") is False:
-        return {"action": "decline", "delay": 0.0, "why": verdict.get("reason") or "她没接"}
+        return {"action": "reject", "delay": 0.0, "why": verdict.get("reason") or "她拒接了"}
     if float(verdict.get("delay") or 0) > 0:
         return {"action": "wait", "delay": float(verdict["delay"]),
                 "why": verdict.get("reason") or "她想再响一会儿"}
-    return {"action": "decline" if fallback_skip else "answer", "delay": 0.0,
-            "why": "她的回答看不懂，按兜底" + ("不接" if fallback_skip else "接上")}
+    return {"action": "reject" if fallback_reject else "answer", "delay": 0.0,
+            "why": "她的回答看不懂，按兜底" + ("拒接" if fallback_reject else "接上")}
 
 
 class AnswerDecider:
@@ -342,14 +390,15 @@ class AnswerDecider:
     状态：
         ask       这一帧第一次看到来电，调用方该去问她（调模型）
         pending   她说「等几秒」，还没到点
-        answer    决定接了（points 由调用方真点）
-        decline   决定不接，别再问
+        answer    决定接了（点绿色接听键）
+        reject    决定拒接（点红色拒接键）
     """
 
     ASK = "ask"
     PENDING = "pending"
     ANSWER = "answer"
-    DECLINE = "decline"
+    REJECT = "reject"
+    DECLINE = REJECT   # 旧名保留，老代码/老测试里还能用
 
     def __init__(self, policy: str = "decide", on_error: str = "answer", wait_max: float = 5.0):
         self.policy = policy
@@ -380,7 +429,7 @@ class AnswerDecider:
             cur["state"] = self.PENDING
             cur["due"] = float(now) + float(d["delay"])
         else:
-            cur["state"] = self.ANSWER if d["action"] == "answer" else self.DECLINE
+            cur["state"] = self.ANSWER if d["action"] == "answer" else self.REJECT
         return {**d, "caller": cur["caller"]}
 
     def tick(self, hwnd: int, now: float) -> bool:
