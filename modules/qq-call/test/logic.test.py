@@ -17,7 +17,7 @@ import logic  # noqa: E402
 
 
 class CallGateTest(unittest.TestCase):
-    """① 来电事件 → 接听 / 不接。"""
+    """① 来电事件 → 接听 / 拒接。"""
 
     def setUp(self):
         self.gate = logic.CallGate(cooldown=10.0, auto=True)
@@ -60,6 +60,14 @@ class CallGateTest(unittest.TestCase):
         self.gate.observe(1001, True, 100.0)
         self.assertEqual(self.gate.on_window_gone(1001), "missed")
         self.assertEqual(self.gate.state, logic.CallGate.IDLE)
+
+    def test_点过拒接就进入已拒接_窗口消失算已拒接(self):
+        self.gate.observe(1001, True, 100.0)
+        self.gate.mark_rejected(1001, 100.0)
+        self.assertEqual(self.gate.state, logic.CallGate.REJECTED)
+        self.assertEqual(self.gate.observe(1001, True, 105.0), "cooldown")
+        self.assertEqual(self.gate.on_window_gone(1001), "rejected")
+        self.assertEqual(self.gate.state, logic.CallGate.ENDED)
 
     def test_结束后再来电报到新状态(self):
         self.gate.observe(1001, True, 100.0)
@@ -235,7 +243,7 @@ class CallerTest(unittest.TestCase):
 
     def test_常见标题(self):
         self.assertEqual(logic.caller_from_title("小明 邀请你语音通话"), "小明")
-        self.assertEqual(logic.caller_from_title("  阿澜 正在向你发起语音通话 "), "阿澜")
+        self.assertEqual(logic.caller_from_title("  阿雪 正在向你发起语音通话 "), "阿雪")
 
     def test_认不出来就是未知号码(self):
         self.assertEqual(logic.caller_from_title(""), "未知号码")
@@ -247,13 +255,15 @@ class CallerTest(unittest.TestCase):
 
 
 class VerdictTest(unittest.TestCase):
-    """她那一行回话 → 接 / 不接 / 等几秒。"""
+    """她那一行回话 → 接 / 拒接 / 等几秒。"""
 
     def test_接(self):
         self.assertTrue(logic.parse_verdict("接")["answer"])
 
-    def test_不接不会被接抢走(self):
-        self.assertFalse(logic.parse_verdict("不接")["answer"])
+    def test_拒接不会被接抢走(self):
+        self.assertFalse(logic.parse_verdict("拒接")["answer"])
+        self.assertFalse(logic.parse_verdict("不接")["answer"])  # 旧说法仍等同拒接
+        self.assertFalse(logic.parse_verdict("拒绝")["answer"])
 
     def test_带理由(self):
         got = logic.parse_verdict("接｜想你了")
@@ -284,12 +294,12 @@ class DecideTest(unittest.TestCase):
     def test_总是接(self):
         self.assertEqual(logic.decide_answer("always", None)["action"], "answer")
 
-    def test_一律不接(self):
-        self.assertEqual(logic.decide_answer("never", {"answer": True})["action"], "decline")
+    def test_一律拒接(self):
+        self.assertEqual(logic.decide_answer("never", {"answer": True})["action"], "reject")
 
-    def test_她说不接就不接(self):
+    def test_她说拒接就拒接(self):
         got = logic.decide_answer("decide", {"answer": False, "reason": "不想聊"})
-        self.assertEqual(got["action"], "decline")
+        self.assertEqual(got["action"], "reject")
         self.assertEqual(got["why"], "不想聊")
 
     def test_她说接就接(self):
@@ -302,11 +312,11 @@ class DecideTest(unittest.TestCase):
 
     def test_没判断按兜底(self):
         self.assertEqual(logic.decide_answer("decide", None, "answer")["action"], "answer")
-        self.assertEqual(logic.decide_answer("decide", None, "skip")["action"], "decline")
+        self.assertEqual(logic.decide_answer("decide", None, "skip")["action"], "reject")
 
     def test_看不懂也按兜底(self):
         self.assertEqual(logic.decide_answer("decide", {"answer": None, "delay": 0}, "answer")["action"], "answer")
-        self.assertEqual(logic.decide_answer("decide", {"answer": None, "delay": 0}, "skip")["action"], "decline")
+        self.assertEqual(logic.decide_answer("decide", {"answer": None, "delay": 0}, "skip")["action"], "reject")
 
 
 class DeciderTest(unittest.TestCase):
@@ -322,12 +332,12 @@ class DeciderTest(unittest.TestCase):
         d.resolve(2001, {"answer": True}, 101.0)
         self.assertEqual(d.begin(2001, "小明", 102.0), d.ANSWER)
 
-    def test_不接就一直不接(self):
+    def test_拒接就一直拒接(self):
         d = logic.AnswerDecider()
         d.begin(2001, "小明", 100.0)
         d.resolve(2001, {"answer": False, "reason": "在忙"}, 101.0)
-        self.assertEqual(d.begin(2001, "小明", 103.0), d.DECLINE)
-        self.assertEqual(d.state(2001), d.DECLINE)
+        self.assertEqual(d.begin(2001, "小明", 103.0), d.REJECT)
+        self.assertEqual(d.state(2001), d.REJECT)
 
     def test_等几秒到点才接(self):
         d = logic.AnswerDecider(policy="decide", wait_max=5)
@@ -358,6 +368,58 @@ class DeciderTest(unittest.TestCase):
         r = d.resolve(2001, None, 101.0)
         self.assertEqual(r["action"], "answer")
         self.assertEqual(r["why"], "策略：总是接")
+
+
+class WardrobeTest(unittest.TestCase):
+    """衣柜摘出来单独收着：平时不进上下文，问起穿着才带上。"""
+
+    PERSONA = """你是小雪。
+【你的样子】
+- 蓝色的长卷发
+【衣柜 — 衣服不固定，开放式的】
+- 女仆装只是最常穿的一套
+【衣柜清单 — 具体能穿的搭配】
+· 家里日常
+  · 白色宽松 T 恤配海蓝棉短裤
+【你的生活】
+- 在追剧"""
+
+    def test_两段衣柜都摘出来(self):
+        body, box = logic.split_wardrobe(self.PERSONA)
+        self.assertEqual(box.count("【衣柜"), 2)
+        self.assertIn("长卷发", body)
+        self.assertIn("【你的生活】", body)
+        self.assertNotIn("女仆装", body)
+        self.assertNotIn("棉短裤", body)
+
+    def test_摘完剩下的人格还是完整的(self):
+        body, box = logic.split_wardrobe(self.PERSONA)
+        self.assertTrue(body.startswith("你是小雪。"))
+        self.assertIn("在追剧", body)
+        self.assertTrue(box.startswith("【衣柜"))
+
+    def test_没有衣柜段就原样返回(self):
+        body, box = logic.split_wardrobe("你是小雪。\n【你的生活】\n- 在追剧")
+        self.assertEqual(box, "")
+        self.assertEqual(body, "你是小雪。\n【你的生活】\n- 在追剧")
+
+    def test_空人格不炸(self):
+        self.assertEqual(logic.split_wardrobe(""), ("", ""))
+        self.assertEqual(logic.split_wardrobe(None), ("", ""))
+
+    def test_markdown标题也能摘(self):
+        body, box = logic.split_wardrobe("你是小雪。\n## 衣柜\n- 蓝白女仆装\n## 你的生活\n- 在追剧")
+        self.assertIn("蓝白女仆装", box)
+        self.assertNotIn("蓝白女仆装", body)
+        self.assertIn("在追剧", body)
+
+    def test_问起穿着才带衣柜(self):
+        for text in ("你今天穿的什么", "换身衣服吧", "那条裙子还在吗", "你穿鞋了吗", "屋里冷不冷，穿外套没"):
+            self.assertTrue(logic.wants_wardrobe(text), text)
+
+    def test_闲聊不带衣柜(self):
+        for text in ("今天天气不错", "你吃饭了吗", "我等下打给你", "昨晚睡得好不好", ""):
+            self.assertFalse(logic.wants_wardrobe(text), text)
 
 
 if __name__ == "__main__":
